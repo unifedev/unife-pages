@@ -1,8 +1,30 @@
 # Changelog
 
-Derived from the private monorepo's CHANGELOG (`unifedev/unife` e003162): the parts that
+Derived from the private monorepo's CHANGELOG (`unifedev/unife` d99a905): the parts that
 concern the Claude Code plugin and the server inlined into it. References to `reviews/`, `NOTES.md`, `DESIGN.md`
 and branch names are to that monorepo.
+
+## 0.6.38 — 2026-11-14
+
+A thought is a step in the chat: the transcript carries a row of kind `thinking`, and the built-in home draws it as
+a step (unife-thinking-is-a-step-in-the-chat).
+
+`@unifedev/claude-pages` 0.6.38; `@unifedev/pages-core` 0.6.18. No agent text changed: the agents' guide does not name
+the `thinking` row yet. The bb plugin `@unifedev/thread-pages` stays 1.14.13 and gets nothing from this release. The
+home's phone layout and Safari's handling of the new tab are still not tried on a phone.
+
+### Added
+
+- **Claude Code hands its thoughts to the page.** The plugin keeps one row per thought, from its first piece to its
+  block or its turn's end, timed from its model call's start; it sends a block's pieces before its row, and every row
+  on one ordered chain. Its background starts ask for `showThinkingSummaries`, so a thought's summary reaches the row.
+  Tests: `test/mod/mod.test.ts`, `test/daemon/control.test.ts`, `test/daemon/start-argv.test.ts`
+  (unife-thinking-is-a-step-in-the-chat; 06 R-P5, R-P8).
+
+### Fixed
+
+- **On Claude Code, a session's `turnEndedAtMs` moves only when a turn ends,** no longer at a bridge's hello
+  (unife-thinking-is-a-step-in-the-chat; 03 R5.11b).
 
 ## 0.6.37 — 2026-11-14
 

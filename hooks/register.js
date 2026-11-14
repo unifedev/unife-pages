@@ -8,7 +8,7 @@ var state = {
   pageRoot: null,
   pageUrl: null,
   pluginRoot: "",
-  pluginVersion: "0.6.37",
+  pluginVersion: "0.6.38",
   socketPath: null,
   nodePath: null,
   bridge: null,
@@ -31,6 +31,8 @@ var state = {
   contributors: /* @__PURE__ */ new Map(),
   chunkOutbox: [],
   lastFlushMs: 0,
+  chunkFlight: Promise.resolve(),
+  chunkQueued: null,
   cwd: "",
   underHost: null,
   home: null,
@@ -381,28 +383,47 @@ function stamp(e, atMs) {
 }
 async function sendRow($, e) {
   const row = stamp(e, await $.clock.now());
+  void flushChunks($);
   if (!state.token && state.keptRows) {
     if (state.keptRows.length < KEPT_ROWS) state.keptRows.push(row);
     return;
   }
-  await post($, "rows", [row]);
+  const run = state.chunkFlight.then(() => post($, "rows", [row]));
+  state.chunkQueued = null;
+  state.chunkFlight = run.then(() => {
+  }, () => {
+  });
+  await run;
 }
 var KEPT_ROWS = 100;
 var FLUSH_MS = 250;
 var FLUSH_BYTES = 2048;
-function pushChunk(turnId, step, c, agentId, atMs) {
-  if (c.kind !== "text" || typeof c.text !== "string" || typeof c.index !== "number") return;
+function pushChunk(turnId, step, c, agentId, atMs, beganAtMs) {
+  if (typeof c.index !== "number") return;
+  if (c.kind === "thinking" && beganAtMs !== void 0) {
+    state.chunkOutbox.push({ kind: "thinking", turnId, step, index: c.index, thinking: typeof c.text === "string" ? c.text : "", beganAtMs, ...agentId ? { agentId } : {}, atMs });
+    return;
+  }
+  if (c.kind !== "text" || typeof c.text !== "string") return;
   state.chunkOutbox.push({ turnId, step, index: c.index, text: c.text, ...agentId ? { agentId } : {}, atMs });
 }
 function outboxBytes() {
-  return state.chunkOutbox.reduce((n, c) => n + c.text.length, 0);
+  return state.chunkOutbox.reduce((n, c) => n + (c.kind === "thinking" ? c.thinking.length : c.text.length), 0);
 }
-async function flushChunks($) {
-  if (!state.chunkOutbox.length) return;
-  const batch = state.chunkOutbox;
-  state.chunkOutbox = [];
-  state.lastFlushMs = await $.clock.now();
-  await post($, "chunks", batch);
+function flushChunks($) {
+  if (state.chunkQueued) return state.chunkQueued;
+  const run = state.chunkFlight.then(async () => {
+    state.chunkQueued = null;
+    if (!state.chunkOutbox.length) return;
+    const batch = state.chunkOutbox;
+    state.chunkOutbox = [];
+    state.lastFlushMs = await $.clock.now();
+    await post($, "chunks", batch);
+  });
+  state.chunkQueued = run;
+  state.chunkFlight = run.catch(() => {
+  });
+  return run;
 }
 
 // src/mod/pages-noun.ts
@@ -895,7 +916,7 @@ function flushHeld($) {
 }
 
 // src/mod/register.ts
-var PLUGIN_VERSION = "0.6.37";
+var PLUGIN_VERSION = "0.6.38";
 async function ids($) {
   state.sessionId = await $.session.id();
   state.cwd = await $.session.cwd();
@@ -1020,6 +1041,9 @@ function register(on) {
     return next(e);
   }).catch(($, e, next) => guard(next, e));
   on("turn.step", async function* ($, e, next) {
+    const callStart = Date.now();
+    const began = /* @__PURE__ */ new Map();
+    let last = null;
     const stream = next(e);
     let result;
     for (; ; ) {
@@ -1029,8 +1053,12 @@ function register(on) {
         break;
       }
       const c = value;
-      pushChunk(e.turnId, e.index, c, e.agentId, Date.now());
-      if (c.kind === "text" && (Date.now() - state.lastFlushMs >= FLUSH_MS || outboxBytes() >= FLUSH_BYTES)) void flushChunks($);
+      const now = Date.now();
+      const opens = c.kind === "thinking" && typeof c.index === "number" && !began.has(c.index);
+      if (opens) began.set(c.index, last && last.index !== c.index ? last.at : callStart);
+      if (opens || c.kind !== "thinking" || c.text) pushChunk(e.turnId, e.index, c, e.agentId, now, typeof c.index === "number" ? began.get(c.index) : void 0);
+      if (typeof c.index === "number") last = { index: c.index, at: now };
+      if ((c.kind === "text" || c.kind === "thinking") && (Date.now() - state.lastFlushMs >= FLUSH_MS || outboxBytes() >= FLUSH_BYTES)) void flushChunks($);
       yield c;
     }
     void flushChunks($);

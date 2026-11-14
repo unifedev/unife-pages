@@ -742,7 +742,7 @@ function run(argv, opts) {
     });
   });
 }
-var startSettings = (env) => `--settings=${JSON.stringify({ env: { ...env, BB_THREAD_ID: "" } })}`;
+var startSettings = (env) => `--settings=${JSON.stringify({ env: { ...env, BB_THREAD_ID: "" }, showThinkingSummaries: true })}`;
 function unlisted(row, args) {
   const out = [];
   if (args.model !== void 0 && !row.models.some((m) => m.id === args.model)) out.push("model");
@@ -1050,6 +1050,11 @@ import path10 from "node:path";
 var cursorOf = (seq) => String(seq).padStart(12, "0");
 var CURSOR_RE = /^\d{1,12}$/;
 var textOf = (blocks) => blocks.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("");
+function servedThought(m) {
+  const { text, ...rest } = m;
+  const trimmed = typeof text === "string" ? text.trimEnd() : "";
+  return trimmed ? { ...rest, text: trimmed } : rest;
+}
 var Rows = class {
   constructor(sessionsDir2, pluginName = "unife-pages") {
     this.sessionsDir = sessionsDir2;
@@ -1162,6 +1167,13 @@ var Rows = class {
             } else {
               this.push(id, s, { id: tid, kind: "tool", tool: { name, input: b.input }, done: false, ...base });
             }
+          } else if (b.type === "thinking" || b.type === "redacted_thinking") {
+            const text = b.type === "thinking" && typeof b.thinking === "string" ? b.thinking : "";
+            const idx = this.oldestThought(s, r.agentId);
+            if (idx >= 0) {
+              const began = s.rows[idx].atMs;
+              this.update(id, s, idx, { text, done: true, durationMs: Math.max(0, Math.round(r.atMs - began)), uuid: r.uuid });
+            } else this.push(id, s, { id: r.uuid, kind: "thinking", ...text ? { text } : {}, done: true, ...base });
           }
         }
         return;
@@ -1192,24 +1204,32 @@ var Rows = class {
   oldestStreaming(s, agentId) {
     return s.rows.findIndex((row) => row.kind === "assistant" && !row.done && !row.uuid && row.turnId !== void 0 && (row.agentId ?? null) === (agentId ?? null));
   }
-  /** turn.step text chunks: the first for (turnId, step, index) creates a streaming row; later ones append. */
+  /** The oldest thought of the same loop (main, or one subagent) that its block has not ended yet. */
+  oldestThought(s, agentId) {
+    return s.rows.findIndex((row) => row.kind === "thinking" && !row.done && !row.uuid && row.turnId !== void 0 && (row.agentId ?? null) === (agentId ?? null));
+  }
+  /** turn.step chunks: the first for (turnId, step, index) creates a streaming row (a reply's, or a thought's at its
+   *  beginning); later ones append. */
   chunk(id, c) {
     const s = this.load(id);
     const rowId = `${c.turnId}:${c.step}:${c.index}`;
     const idx = s.byRowId.get(rowId) ?? -1;
+    const piece = c.kind === "thinking" ? c.thinking : c.text;
     if (idx >= 0) {
       const prev = s.rows[idx];
       if (prev.done) return;
-      this.update(id, s, idx, { text: (prev.text ?? "") + c.text });
+      if (piece) this.update(id, s, idx, { text: (prev.text ?? "") + piece });
+    } else if (c.kind === "thinking") {
+      this.push(id, s, { id: rowId, kind: "thinking", ...piece ? { text: piece } : {}, done: false, atMs: c.beganAtMs, turnId: c.turnId, ...c.agentId ? { agentId: c.agentId } : {} });
     } else {
       this.push(id, s, { id: rowId, kind: "assistant", text: c.text, done: false, atMs: c.atMs, turnId: c.turnId, ...c.agentId ? { agentId: c.agentId } : {} });
     }
   }
-  /** The turn ended: any streaming row of it still open is final as it stands. */
+  /** The turn ended: any streaming row of it still open is final as it stands; a thought then has no time. */
   finishTurn(id, turnId) {
     const s = this.load(id);
     s.rows.forEach((row, i) => {
-      if (row.turnId === turnId && !row.done && row.kind === "assistant") this.update(id, s, i, { done: true });
+      if (row.turnId === turnId && !row.done && (row.kind === "assistant" || row.kind === "thinking")) this.update(id, s, i, { done: true });
     });
   }
   /** $.session.messages() once, when the daemon had no rows (D-C11). */
@@ -1256,7 +1276,7 @@ var Rows = class {
       slice = s.rows.filter((r) => r.seq > a).slice(0, limit2);
     } else slice = s.rows.slice(-limit2);
     const first = slice[0], last = slice[slice.length - 1];
-    const messages = slice.map(({ seq: _seq, ...m }) => m);
+    const messages = slice.map(({ seq: _seq, ...m }) => m.kind === "thinking" ? servedThought(m) : m);
     return {
       messages,
       prevCursor: first && first.seq > 1 ? first.cursor : null,
@@ -3005,7 +3025,7 @@ var messageSchema = object({
   turnId: optional(string({ min: 1, max: 256, label: "Turn id" })),
   agentId: optional(string({ min: 1, max: 256, label: "Agent id" })),
   cursor,
-  kind: literal(["user", "assistant", "tool", "notice", "question"], "Kind"),
+  kind: literal(["user", "assistant", "tool", "notice", "question", "thinking"], "Kind"),
   text: optional(string({ max: LIMITS.messageTextChars, label: "Text" })),
   from: optional(object({ kind: literal(["reader", "page", "session", "plugin", "schedule"], "From"), label: optional(title("Label")) })),
   tool: optional(
@@ -3024,6 +3044,7 @@ var messageSchema = object({
     })
   ),
   files: optional(array(object({ name: string({ min: 1, max: 1024, label: "Name" }), path: optional(string({ max: 4096, label: "Path" })), mimeType: string({ max: 255, label: "Type" }), sizeBytes: integer(0, Number.MAX_SAFE_INTEGER, "Size") }), 64)),
+  durationMs: optional(integer(0, Number.MAX_SAFE_INTEGER, "Duration")),
   done: boolean(),
   truncated: optional(literal([true]))
 });
@@ -17606,6 +17627,7 @@ function projectRow(row) {
     out.question = { id: row.question.id, answered: row.question.answered };
     if (row.question.options !== void 0) out.question.options = row.question.options.map((option) => ({ questionId: option.questionId, id: option.id, label: option.label }));
   }
+  if (row.durationMs !== void 0) out.durationMs = row.durationMs;
   if (row.files !== void 0) out.files = row.files.map((file) => ({ name: file.name, ...file.path !== void 0 ? { path: file.path } : {}, mimeType: file.mimeType, sizeBytes: file.sizeBytes }));
   if (row.truncated === true) out.truncated = true;
   return out;
@@ -19240,6 +19262,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
   .trow .chv { color: var(--muted); flex: none; margin-left: auto; }
   .trow[aria-expanded="true"] { background: var(--surface); border-radius: 6px 6px 0 0; }
   .tbox { background: var(--surface); border-radius: 0 0 8px 8px; padding: 6px 12px 10px; font: 12.5px/18px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; margin: 0 0 4px; color: var(--ink); }
+  .tbox.think { font: 14px/20px var(--font); color: var(--ink2); }
   .tbox .lbl { color: var(--muted); font-family: var(--font); font-size: 12px; display: block; margin: 6px 0 2px; }
   .tbox .out { display: block; margin-top: 6px; color: var(--ink2); }
   .sysline { color: var(--muted); display: flex; gap: 8px; align-items: center; }
@@ -19386,6 +19409,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M12 11v5M12 8h.01"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5.5 7.5 4.5 4.5-4.5 4.5M12.5 17h6.5"/></symbol>
     <symbol id="i-agent" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 2.9a9.1 9.1 0 1 0 0 18.2 9.1 9.1 0 1 0 0-18.2zM9.2 9.6a1.1 1.8 0 1 0 0 3.6 1.1 1.8 0 1 0 0-3.6zM14.8 9.6a1.1 1.8 0 1 0 0 3.6 1.1 1.8 0 1 0 0-3.6z"/></symbol>
+    <symbol id="i-think" viewBox="0 0 24 24"><path d="M9 18.5h6M10 21h4M12 3.5a5.75 5.75 0 0 0-3.4 10.4c.6.45.9 1.1.9 1.85v.25h5v-.25c0-.75.3-1.4.9-1.85A5.75 5.75 0 0 0 12 3.5z"/></symbol>
     <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3z"/><path d="M14.5 6.5 17 4l3 3-2.5 2.5"/></symbol>
   </defs>
 </svg>
@@ -19738,6 +19762,8 @@ var BUILTIN_HOME_HTML = `<!doctype html>
     const late = new Promise((_, fail) => { timer = setTimeout(() => fail(Object.assign(new Error("The host did not answer in time."), { code: "unavailable" })), READ_MS); });
     return Promise.race([answer, late]).finally(() => clearTimeout(timer));
   }
+  /** Calls the budget would let go now, beside what already waits: the chat spends a read it may wait for only where there is room. */
+  const room = () => Math.min(BURST, tokens + ((Date.now() - refilledAt) * RATE) / 60000) - waiting.length;
   /** One capability call under the hub's budget; \`urgent\` for what the reader just did. */
   function call(method, params, urgent) {
     // A press that opens a tab goes at once, counted but never queued: the shell claims the tab while the reader's
@@ -19812,7 +19838,9 @@ var BUILTIN_HOME_HTML = `<!doctype html>
   // A page starts at 50 rows and halves whenever the host answers \`response_too_large\`. The first 200 sessions load
   // at once; "Show more agents" loads the next; the watch refreshes the first page and one further page per tick.
   let pageLimit = 50, pages = [], rotation = 0, stale = [], listErrorShown = false, capped = false;
-  let stopSnapshot = null, perWorkspace = false, generation = 0, nudgeWorkspace = null;
+  let stopSnapshot = null, perWorkspace = false, generation = 0, nudgeWorkspace = null, readWorkspaceNow = null;
+  /** When the host made the one list applied last, by its own clock: a scoped read older than it does not replace it. */
+  let listMadeAt = 0;
   /** Per workspace: the cursor past its newest page, for search. */
   const moreBy = new Map();
   const WANT = 200;
@@ -19976,6 +20004,20 @@ var BUILTIN_HOME_HTML = `<!doctype html>
     renderList();
     if (refresh) refresh();
   }
+  /** One agent's state, read now beside the list's round, where its chat's rows say something the state it holds
+   *  does not: its workspace's newest rows, which replace that workspace's in the list. 05 R-S12 */
+  async function readStateNow(id) {
+    const one = lookup(id);
+    if (!one) return;
+    if (perWorkspace) { if (readWorkspaceNow && one.workspaceId) await readWorkspaceNow(one.workspaceId); return; }
+    if (!pages.length) return;
+    const page = await call("sessions.snapshot", listParams(one.workspaceId ? { workspaceId: one.workspaceId } : {}), true);
+    if (page.generatedAtMs < listMadeAt) return;
+    listMadeAt = page.generatedAtMs;
+    const fresh = new Map(page.sessions.map((session) => [session.id, session]));
+    pages = pages.map((held) => ({ ...held, rows: held.rows.map((session) => fresh.get(session.id) || session) }));
+    applySessions(pages.flatMap((held) => held.rows), page.generatedAtMs);
+  }
   const moreCursor = () => (pages.length ? pages[pages.length - 1].next : null);
   async function loadPage(own) {
     const cursor = moreCursor();
@@ -20004,7 +20046,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
     // A host's one list promises no order across workspaces (one host's comes workspace after workspace): with more than one,
     // the hub reads each workspace, so every one shows its newest sessions. 03 R5.12a; U57
     if (workspaces.length > 1) perWorkspace = true;
-    nudgeWorkspace = null;
+    nudgeWorkspace = null; readWorkspaceNow = null;
     if (perWorkspace) { stopSnapshot = pollByWorkspace(own); return; }
     const params = listParams();
     stopSnapshot = every("sessions.snapshot", params, SNAPSHOT_MS, async (value, error) => {
@@ -20037,7 +20079,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
           }
         }
       } catch (loadError) { if (loadError.code !== "rate_limited") listFailed(loadError); }
-      if (own === generation) applySessions(pages.flatMap((page) => page.rows), value.generatedAtMs);
+      if (own === generation) { listMadeAt = value.generatedAtMs; applySessions(pages.flatMap((page) => page.rows), value.generatedAtMs); }
     });
   }
   /** One read per workspace, the newest page of each: hot workspaces (a session working, waiting, unread or active in
@@ -20140,6 +20182,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
         show();
       } catch (error) { /* the next pass reads it */ }
     };
+    readWorkspaceNow = readNow;
     nudgeWorkspace = (id) => {
       prefer = id;
       asks += 1;
@@ -20923,11 +20966,15 @@ var BUILTIN_HOME_HTML = `<!doctype html>
     const status = h("p", { class: "status", role: "status" });
     const readonly = h("div", { class: "readonly", hidden: true, text: "Archived: read-only." });
     let current = lookup(id);
-    const working = () => !!current && current.state === "working";
+    /** The state the chat draws by: the agent's as last read; while a read the rows asked for is out, working where the
+     *  newest turn has a row not yet final under an agent held as not running. 05 R-S12 */
+    let byRows = false;
+    const stateOf = () => (byRows && !(current && (current.state === "working" || current.state === "waiting")) ? "working" : current ? current.state : null);
+    const working = () => stateOf() === "working";
     const comp = composer({ id: "hub-chat-prompt", placeholder: "Message this agent\u2026", label: "Message this agent", files: true,
       canSend: (typed) => typed || (working() && has("sessions.stop")),
       onInput: (text) => chatDrafts.set(id, text),
-      onEmpty: () => { if (working() && has("sessions.stop")) stopSession(current); },
+      onEmpty: () => { if (working() && has("sessions.stop")) void stopSession(current).then(() => { ending = 5; void askState(false); }); },
       onSent: () => sendLook(),
       steer: true,
       submit: (prompt, files, mode) => sendTo(prompt, files, mode) });
@@ -20974,12 +21021,14 @@ var BUILTIN_HOME_HTML = `<!doctype html>
         const result = await call("sessions.send", params, true);
         chatDrafts.delete(id);
         status.textContent = result.delivery === "steered" ? "Steered: it interrupted the turn." : result.delivery === "queued" ? (current && current.state === "stopped" ? "Queued: it reaches the agent when it runs again." : "Queued: it reaches the agent after the current turn.") : "";
-        const sent = { text: prompt, files: files.map((file) => ({ name: file.name, sizeBytes: file.size })), lastHeld };
+        const sent = { text: prompt, files: files.map((file) => ({ name: file.name, sizeBytes: file.size })), lastHeld, started: result.delivery === "started" };
         pending.push(sent);
         lineUntil = status.textContent ? { sent } : null;
         // Its row already there: it is not shown a second time, and the line leaves at the next row after it.
         settleSent(true);
         sig = ""; draw();
+        // Taken at once by an agent held as not running: it runs from now, whatever the state the list last read says.
+        if (result.delivery === "started" && !working()) void askState(false);
         return true;
       } catch (error) {
         if (error && error.code === "cancelled") { status.textContent = "Nothing sent."; return false; }
@@ -21015,7 +21064,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
       if (filling) return;
       const list = value.messages;
       // Nothing shown yet: this read is the start, and history pages back from it.
-      if (!order.length) { prev = value.prevCursor; exhausted = value.prevCursor === null; first = false; merge(list, false); draw(); return; }
+      if (!order.length) { prev = value.prevCursor; exhausted = value.prevCursor === null; first = false; merge(list, false); checkRows(); draw(); return; }
       first = false;
       if (list.length && !list.some((message) => rows.has(message.id))) {
         // More rows arrived since the last read than one read holds: page back from the oldest new row until the pages
@@ -21036,8 +21085,50 @@ var BUILTIN_HOME_HTML = `<!doctype html>
         merge(gap, false);
       }
       merge(list, false);
+      checkRows();
       draw();
     });
+    /** The newest turn's rows against the state held, at each read of them. A row not yet final under an agent held as
+     *  not running (a turn began) reads the agent's state now instead of at the list's round, once for those rows, and
+     *  the turn is drawn running meanwhile; new rows all final under such an agent (a turn begun unseen) read it once
+     *  per change. Rows all final under an agent held as working (a turn ended, or was
+     *  stopped; the host says so a moment after its last row) read it at once where the hub's budget has room, else
+     *  once they stood unchanged over a whole read (within a turn the next row usually comes first), and at the next
+     *  two reads while that holds. With several workspaces the budget is near full, so a read the rows ask for is spent
+     *  only where they disagree with the state. */
+    let rowsSeen = null, stateAsk = null, askAgain = false, closedReads = 0;
+    /** After the reader's Stop: the state is read at each read of the rows until the agent is no longer held as working, five at most. */
+    let ending = 0;
+    function checkRows() {
+      let at = order.length;
+      while (at > 0 && rows.get(order[at - 1]).kind !== "user") at -= 1;
+      const items = order.slice(at).map((rowId) => rows.get(rowId));
+      const seen = JSON.stringify(items.map((m) => [m.id, m.done]));
+      const firstLook = rowsSeen === null, changed = seen !== rowsSeen;
+      rowsSeen = seen;
+      const open = items.some((m) => !m.done);
+      const held = current && (current.state === "working" || current.state === "waiting");
+      closedReads = !open && items.length && current && current.state === "working" ? (changed ? 1 : closedReads + 1) : 0;
+      if (!current || current.state !== "working") ending = 0;
+      if (ending > 0) { ending -= 1; void askState(false); return; }
+      if (open && !held) { if (changed) void askState(!firstLook); }
+      // New rows, all final, under an agent held as not running: a turn the chat did not see begin (a wake, a turn
+      // begun in the terminal, its thought already ended when read). Read once per change of those rows. D2
+      else if (!held && changed && !firstLook) void askState(false);
+      else if ((closedReads === 1 && room() >= 4) || (closedReads >= 2 && closedReads <= 4)) void askState(false);
+    }
+    async function askState(fromRows) {
+      if (fromRows) byRows = true;
+      if (stateAsk) { if (fromRows) askAgain = true; return; }
+      stateAsk = readStateNow(id).catch(() => {});
+      await stateAsk;
+      stateAsk = null;
+      byRows = false;
+      sig = ""; draw();
+      sendLook();
+      // New rows that began a turn came while it was out: asked again for them.
+      if (askAgain) { askAgain = false; rowsSeen = ""; checkRows(); }
+    }
     async function loadOlder() {
       if (loadingOlder || exhausted || !prev) return;
       loadingOlder = true;
@@ -21094,15 +21185,18 @@ var BUILTIN_HOME_HTML = `<!doctype html>
       sig = ""; draw(true);
     }
 
-    /** A turn runs only while it is the newest and the agent works or waits on the reader; any other state has ended it. */
-    const runs = (index, count) => index === count - 1 && !!current && (current.state === "working" || current.state === "waiting");
+    /** A turn runs only while it is the newest and the agent works or waits on the reader; any other state has ended it.
+     *  A message the agent took at once is the running turn's start, not the turn held: until a row comes after it. */
+    const runs = (index, count) => index === count - 1 && !pending.some((sent) => sent.started && order.length - 1 <= sent.lastHeld) && (stateOf() === "working" || stateOf() === "waiting");
+    /** A step of a turn: a tool step or a thought. 08 A226 */
+    const isStep = (message) => message.kind === "tool" || message.kind === "thinking";
     let liveKey = null;
     function draw(keep) {
       settleSent();
       const asked = current && current.state === "waiting" && current.waiting && current.waiting.id ? current.waiting.id : null;
       // The step the card asks about has no row while the card shows. H13a
       const list = order.map((rowId) => rows.get(rowId)).filter((message) => !(asked && message.kind !== "user" && (message.id === asked || (message.kind === "question" && message.question && !message.question.answered && message.question.id === asked))));
-      const next = JSON.stringify([list.map((m) => [m.id, (m.text || "").length, (m.text || "").slice(-24), m.done, m.tool && m.tool.result !== undefined, m.question && m.question.answered]), [...chosen], [...toolsOpen], current && current.state, asked, exhausted, pending.length]);
+      const next = JSON.stringify([list.map((m) => [m.id, (m.text || "").length, (m.text || "").slice(-24), m.done, m.durationMs, m.tool && m.tool.result !== undefined, m.question && m.question.answered]), [...chosen], [...toolsOpen], stateOf(), current && current.turnEndedAtMs, asked, exhausted, pending.length]);
       if (next === sig) return;
       sig = next;
       const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
@@ -21124,21 +21218,26 @@ var BUILTIN_HOME_HTML = `<!doctype html>
         const live = runs(index, turns.length);
         if (live) nowLive = { key, firstId: turn.user ? turn.user.id : items.length ? items[0].id : null };
         let firstStep = -1, lastStep = -1;
-        items.forEach((message, at) => { if (message.kind === "tool") { if (firstStep < 0) firstStep = at; lastStep = at; } });
+        items.forEach((message, at) => { if (isStep(message)) { if (firstStep < 0) firstStep = at; lastStep = at; } });
         const before = firstStep < 0 ? items : items.slice(0, firstStep);
         const work = firstStep < 0 ? [] : items.slice(firstStep, lastStep + 1), after = firstStep < 0 ? [] : items.slice(lastStep + 1);
         for (const message of before) { const node = stepRow(message, live); if (node) fragment.append(node); }
         if (work.length || live) {
           const open = work.length > 0 && (chosen.has(key) ? chosen.get(key) : live);
           const from = turn.user ? turn.user.atMs : items.length ? items[0].atMs : Date.now();
-          const busy = live && current.state === "working";
+          const busy = live && stateOf() === "working";
           // Waiting on the reader, the work lasted until it asked.
-          const asking = live && !busy && current.attentionAtMs && current.attentionAtMs > from ? current.attentionAtMs : 0;
-          const until = busy ? Date.now() : Math.max(asking, items.length ? items[items.length - 1].atMs : from);
-          // The count is of the turn's tool steps, on its folded line. 05 R-S12
-          const steps = work.filter((message) => message.kind === "tool").length;
+          const asking = live && !busy && current && current.attentionAtMs && current.attentionAtMs > from ? current.attentionAtMs : 0;
+          // A turn lasted until its last row; a thought's row is timed at its beginning, so where it is the last row
+          // the turn ran to its end: its time, or, for one stopped midway (no time), the host's end of the newest turn.
+          const last = items.length ? items[items.length - 1] : null;
+          const lastEnd = !last ? from : last.kind !== "thinking" ? last.atMs : typeof last.durationMs === "number" ? last.atMs + last.durationMs
+            : !live && index === turns.length - 1 && !pending.length && current && typeof current.turnEndedAtMs === "number" ? Math.max(last.atMs, current.turnEndedAtMs) : last.atMs;
+          const until = busy ? Date.now() : Math.max(asking, lastEnd);
+          // The count is of the turn's steps, its tools and its thoughts, on its folded line. 05 R-S12, 08 A226
+          const steps = work.filter(isStep).length;
           const label = busy ? "Working for " + span(until - from) : "Worked for " + span(until - from) + (!open && !live && steps ? " \xB7 " + steps + (steps === 1 ? " step" : " steps") : "");
-          const toggle = button({ class: "worked st" + (busy ? " live" : ""), "aria-expanded": work.length ? String(open) : null, dataset: { from: String(from) } }, busy ? h("span", { class: "dotw work" }) : null, h("span", { class: "wl", text: label }), work.length ? icon("chev-r", 16, "chev") : null);
+          const toggle = button({ class: "worked st" + (busy ? " live" : ""), "aria-expanded": work.length ? String(open) : null, dataset: { from: String(from), k: "t" + key } }, busy ? h("span", { class: "dotw work" }) : null, h("span", { class: "wl", text: label }), work.length ? icon("chev-r", 16, "chev") : null);
           if (work.length) toggle.addEventListener("click", () => { chosen.set(key, !open); pressed(); });
           fragment.append(toggle);
           if (open) fragment.append(h("div", { class: "tsteps" }, work.map((message) => stepRow(message, live)).filter(Boolean)));
@@ -21150,7 +21249,13 @@ var BUILTIN_HOME_HTML = `<!doctype html>
       liveKey = nowLive;
       for (const sent of pending) fragment.append(userBubble({ kind: "user", text: sent.text, files: sent.files }));
       if (current && current.state === "failed") fragment.append(h("p", { class: "sysline" }, icon("fail", 14), h("span", { text: "The last turn failed." })));
+      // An open thought's box keeps its own scroll while its text grows. T5
+      const boxes = new Map([...col.querySelectorAll(".tbox.think[data-step]")].map((box) => [box.dataset.step, box.scrollTop]));
+      // The step or turn line the reader is on keeps the focus across a redraw, so a key opens and folds it in turn. T11
+      const focused = document.activeElement && col.contains(document.activeElement) ? document.activeElement.dataset.k : null;
       col.replaceChildren(fragment);
+      if (focused) { const again = [...col.querySelectorAll("[data-k]")].find((node) => node.dataset.k === focused); if (again) again.focus({ preventScroll: true }); }
+      for (const box of col.querySelectorAll(".tbox.think[data-step]")) if (boxes.has(box.dataset.step)) box.scrollTop = boxes.get(box.dataset.step);
       if (!keep && (atBottom || !scrolledOnce)) { scroller.scrollTop = scroller.scrollHeight; scrolledOnce = list.length > 0; }
       setTimeout(fillView, 0);
     }
@@ -21169,7 +21274,24 @@ var BUILTIN_HOME_HTML = `<!doctype html>
       if (message.kind === "notice") return /^\\s*[\\w-]*\\s*$/.test(message.text || "") ? null : h("p", { class: "sysline" }, icon("info", 14), h("span", { text: message.text || "" }));
       if (message.kind === "question") return h("p", { class: "sysline" }, icon("ask", 14), h("span", { text: (message.question && message.question.answered ? "Asked: " : "Asks: ") + (message.text || "a question") }));
       if (message.kind === "tool" && message.tool) return toolRow(message, live);
+      if (message.kind === "thinking") return thoughtRow(message, live);
       return h("p", { class: "sysline", text: message.text || "" });
+    }
+    /** A thought: "Thinking" with the dot while its turn runs and it has not ended, then the think icon, "Thought" and
+     *  its time; it opens in place to its text, as plain text, only where it has any. 08 A226 */
+    function thoughtRow(message, live) {
+      const running = !message.done && live;
+      const opens = !!message.text;
+      const open = opens && toolsOpen.has(message.id);
+      const parts = [running ? h("span", { class: "dotw work" }) : icon("think", 16),
+        h("span", { class: "tn" }, running ? "Thinking" : "Thought", !running && typeof message.durationMs === "number" ? h("span", { class: "muted", text: " for " + span(message.durationMs) }) : null)];
+      if (!opens) return h("div", { class: "trow" }, parts);
+      const head = button({ class: "trow", "aria-expanded": String(open), dataset: { k: "s" + message.id } }, parts, icon(open ? "chev-d" : "chev-r", 16, "chv"));
+      head.addEventListener("click", () => { if (open) toolsOpen.delete(message.id); else toolsOpen.add(message.id); pressed(); });
+      if (!open) return head;
+      const box = h("div", { class: "tbox think", dataset: { step: message.id } }, document.createTextNode(message.text));
+      if (message.truncated) box.append(h("span", { class: "lbl", text: "Cut to a bound; the host shows it whole.", style: "margin-top:8px" }));
+      return h("div", null, head, box);
     }
     function toolRow(message, live) {
       const tool = message.tool;
@@ -21178,7 +21300,7 @@ var BUILTIN_HOME_HTML = `<!doctype html>
       // The dot only while it has no result and its turn runs; otherwise its icon and done word. 05 R-S12
       const running = tool.result === undefined && live;
       const verb = verbOf(name);
-      const head = button({ class: "trow", "aria-expanded": String(open) }, running ? h("span", { class: "dotw work" }) : icon(verb.icon, 16),
+      const head = button({ class: "trow", "aria-expanded": String(open), dataset: { k: "s" + message.id } }, running ? h("span", { class: "dotw work" }) : icon(verb.icon, 16),
         h("span", { class: "tn" }, (running ? verb.running : verb.done) + " ", h("em", { text: summarize(tool.input) })), tool.isError ? h("span", { class: "errtag", text: "error" }) : null, icon(open ? "chev-d" : "chev-r", 16, "chv"));
       head.addEventListener("click", () => { if (open) toolsOpen.delete(message.id); else toolsOpen.add(message.id); pressed(); });
       if (!open) return head;
@@ -23834,7 +23956,7 @@ ${this.hostStatus(sessionId)}`;
         const prev = this.d.registry.get(id);
         const patch = { liveState: b.state === "waiting" ? "waiting" : b.state === "working" ? "working" : "idle" };
         if (b.state === "idle") {
-          patch.turnEndedAtMs = typeof b.atMs === "number" ? b.atMs : Date.now();
+          if (b.turnId || prev?.liveState === "working" || prev?.liveState === "waiting") patch.turnEndedAtMs = typeof b.atMs === "number" ? b.atMs : Date.now();
           if (b.turnId) this.d.rows.finishTurn(id, b.turnId);
           this.d.events.add(id, "turn", true, `turn ended${b.reason ? `: ${b.reason}` : ""}`);
         } else if (b.state === "working" && prev?.liveState !== "working") this.d.events.add(id, "turn", false, "turn started");
@@ -23848,7 +23970,10 @@ ${this.hostStatus(sessionId)}`;
         return json3(res, 200, { ok: true });
       }
       case "chunks": {
-        for (const c of Array.isArray(body) ? body : []) if (c && typeof c.turnId === "string" && typeof c.text === "string") this.d.rows.chunk(id, c);
+        for (const c of Array.isArray(body) ? body : []) {
+          if (!c || typeof c.turnId !== "string") continue;
+          if (c.kind === "thinking" ? typeof c.thinking === "string" && typeof c.beganAtMs === "number" : typeof c.text === "string") this.d.rows.chunk(id, c);
+        }
         return json3(res, 200, { ok: true });
       }
       case "backfill": {
