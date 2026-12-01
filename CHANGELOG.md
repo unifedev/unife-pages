@@ -1,9 +1,40 @@
 # Changelog
 
-Derived from the private monorepo's CHANGELOG (`unifedev/unife` a09fc15): the parts that
+Derived from the private monorepo's CHANGELOG (`unifedev/unife` 026669f): the parts that
 concern the Claude Code plugin and the server inlined into it. References to `reviews/`, `NOTES.md`, `DESIGN.md`
 and branch names are to that monorepo. It begins at 0.6.39; each earlier release's notes are in its own tag
 (`unife-pages--v<version>`).
+
+## 0.6.41 — 2026-12-01
+
+The home shows an agent's chat, its page, or both side by side, and opens the agent's page in a new tab. A group in
+the home's list has no Open, and the home calls a workspace a project. The kernel's embed flushes a page's drafts
+before it stops.
+
+`@unifedev/claude-pages` 0.6.41; `@unifedev/pages-core` 0.6.21. The bb plugin `@unifedev/thread-pages` 1.14.16 from
+the branch `bb-1.14` carries only a README fix; its home is unchanged. No agent text changed.
+
+### `@unifedev/pages-core`
+
+- **Chat, Page or Both.** While an agent is open, the home's top bar ends in Chat · Page, and Both (the chat and the
+  page side by side) on a window 1280 px wide or wider, as icons alone under 900 px; the home keeps the choice for
+  the next agent and after a reload, never in its address. Page and Both are unavailable ("No page yet") while the
+  agent has no page, and are offered once it has one, without moving the view. While the agent waits on the reader, a
+  line above its page says so. An id no host issues is not listed. Tests: `test/agent/home.test.ts` (05 R-S12; 08
+  A224, A230).
+- **Open the page in a new tab.** Beside the switch, a button opens the agent's page in a new tab
+  (`pages.open { sessionId, newTab: true }`, sent in the press).
+- **The home's calls while a page is shown.** While a page is shown and for 60 s after, the home keeps its own calls
+  within 40 in any 60 s, and the open chat reads ahead of the list. Test: `test/agent/home.test.ts` (08 A203).
+- **A group has no Open.** A group in the home's list offers its fold and its + and nothing else, and what the home
+  shows names a workspace a project. The protocol is unchanged. Test: `test/agent/home.test.ts` (05 R-S12; 08 A224).
+- **The embed's stop flushes drafts.** Stopping an embed of a `{ sessionId }` frame first has the frame flush its
+  drafts, then closes its channel and empties it, after at most `draftFlushMs`. Test:
+  `test/runtime/kernel/embed.test.ts` (02 R-K4, R4.54).
+
+### `@unifedev/claude-pages`
+
+- `plugin.json` 0.6.41: the daemon bundle carries the pages-core change.
 
 ## 0.6.40 — 2026-12-01
 
