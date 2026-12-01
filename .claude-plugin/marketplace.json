@@ -1,0 +1,14 @@
+{
+  "name": "unife",
+  "description": "Unife Pages for Claude Code: every agent session gets a web page it writes for you and you answer from.",
+  "owner": {
+    "name": "Bartosz"
+  },
+  "plugins": [
+    {
+      "name": "unife-pages",
+      "source": "./",
+      "description": "Unife Pages for Claude Code: every agent session gets a web page it writes for you and you answer from."
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/cli/main.ts
-import fs2 from "node:fs";
-import path4 from "node:path";
+import fs3 from "node:fs";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/paths.ts
@@ -56,6 +56,11 @@ function daemonEnv(env = process.env) {
   for (const [k, v] of Object.entries(env)) if (MACHINE_VARS.has(k) || MACHINE_VAR_FAMILY.test(k)) out[k] = v;
   if (out.CLAUDE_CONFIG_DIR !== void 0 && !path2.isAbsolute(out.CLAUDE_CONFIG_DIR)) delete out.CLAUDE_CONFIG_DIR;
   return out;
+}
+function claudeConfigDir(env = process.env) {
+  if (env.CLAUDE_CONFIG_DIR && path2.isAbsolute(env.CLAUDE_CONFIG_DIR)) return env.CLAUDE_CONFIG_DIR;
+  const home = env.HOME ?? env.USERPROFILE;
+  return home ? path2.join(home, ".claude") : null;
 }
 
 // src/shared/daemon-start.ts
@@ -121,6 +126,84 @@ function spawnDaemon(home, pluginRoot, env = process.env) {
 }
 var backoffMs = (attempt) => Math.min(5e3, 300 * (attempt + 1));
 
+// src/shared/install.ts
+import fs2 from "node:fs";
+import path4 from "node:path";
+function place(p) {
+  if (!p || !path4.isAbsolute(p)) return null;
+  const below = [];
+  for (let at = p; ; ) {
+    try {
+      const real = fs2.realpathSync.native(at);
+      if (below.includes("..")) return null;
+      return path4.join(real, ...below.filter((s) => s !== "." && s !== ""));
+    } catch {
+      const up = path4.dirname(at);
+      if (up === at) return null;
+      below.unshift(path4.basename(at));
+      at = up;
+    }
+  }
+}
+function newerThan(a, b) {
+  const x = /^(\d+)\.(\d+)\.(\d+)$/.exec(a), y = /^(\d+)\.(\d+)\.(\d+)$/.exec(b);
+  if (!x || !y) return false;
+  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) > Number(y[i]);
+  return false;
+}
+function pluginVersion(root) {
+  try {
+    return String(JSON.parse(fs2.readFileSync(path4.join(root, ".claude-plugin", "plugin.json"), "utf8")).version ?? "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+}
+function readInstalls(env = process.env) {
+  const config = claudeConfigDir(env);
+  const out = { cache: config ? place(path4.join(config, "plugins", "cache")) : null, installed: /* @__PURE__ */ new Set(), listed: /* @__PURE__ */ new Map() };
+  if (!config) return out;
+  const read = (file) => {
+    try {
+      return JSON.parse(fs2.readFileSync(file, "utf8"));
+    } catch {
+      return {};
+    }
+  };
+  const plugins = read(path4.join(config, "plugins", "installed_plugins.json")).plugins ?? {};
+  const enabled = read(path4.join(config, "settings.json")).enabledPlugins ?? {};
+  for (const [key, entries] of Object.entries(plugins)) {
+    if (!key.startsWith("unife-pages@") || !Array.isArray(entries)) continue;
+    for (const e of entries) {
+      if (typeof e?.installPath !== "string" || typeof e.scope !== "string") continue;
+      const at = place(e.installPath);
+      if (!at) continue;
+      const scopes = out.listed.get(at) ?? /* @__PURE__ */ new Set();
+      scopes.add(e.scope);
+      out.listed.set(at, scopes);
+      if (e.scope === "user" && enabled[key] === true && isCacheFolder(at, out.cache)) out.installed.add(at);
+    }
+  }
+  return out;
+}
+function isCacheFolder(placed, cache) {
+  if (!cache) return false;
+  const rel = path4.relative(cache, placed);
+  return !!rel && !rel.startsWith("..") && !path4.isAbsolute(rel) && rel.split(path4.sep).length === 3;
+}
+function startRoot(ownRoot, installs) {
+  const own = place(ownRoot);
+  if (!own || !isCacheFolder(own, installs.cache) || installs.installed.has(own)) return ownRoot;
+  const scopes = installs.listed.get(own);
+  if (scopes && (scopes.has("project") || scopes.has("local"))) return ownRoot;
+  let best = null;
+  for (const root of installs.installed) {
+    if (!fs2.existsSync(path4.join(root, "bin", "daemon.js"))) continue;
+    const version = pluginVersion(root);
+    if (!best || newerThan(version, best.version)) best = { root, version };
+  }
+  return best?.root ?? ownRoot;
+}
+
 // src/daemon/control/http.ts
 import http from "node:http";
 function request(opts) {
@@ -184,7 +267,7 @@ async function api(io, method, p, body, tries = 20) {
     } catch (e) {
       const code = e.code;
       if (code !== "ECONNREFUSED" && code !== "ENOENT" || attempt >= tries || io.start === false) throw e;
-      if (attempt === 0) spawnDaemon(home, io.pluginRoot, io.env);
+      if (attempt === 0) spawnDaemon(home, startRoot(io.pluginRoot, readInstalls(io.env)), io.env);
       await new Promise((r) => setTimeout(r, backoffMs(attempt)));
     }
   }
@@ -231,7 +314,7 @@ async function main(argv, io) {
       io.err(USAGE);
       return 1;
     }
-    const body = { to: session ? `/page?session=${encodeURIComponent(session)}` : "/home", print, ...origin !== void 0 ? { origin } : {}, ...folder !== void 0 ? { workspace: path4.resolve(io.cwd ?? process.cwd(), folder) } : {} };
+    const body = { to: session ? `/page?session=${encodeURIComponent(session)}` : "/home", print, ...origin !== void 0 ? { origin } : {}, ...folder !== void 0 ? { workspace: path5.resolve(io.cwd ?? process.cwd(), folder) } : {} };
     const r = await api(io, "POST", address ? "/v1/address" : "/v1/bootstrap", body);
     if (r.status !== 200) {
       io.err(`open refused (${r.status}): ${r.text}`);
@@ -259,7 +342,7 @@ async function main(argv, io) {
     const sub = rest[0] ?? "status";
     const home = io.home ?? stateHome(io.env);
     if (sub === "log") {
-      io.out(fs2.existsSync(logPath(home)) ? fs2.readFileSync(logPath(home), "utf8").split("\n").slice(-200).join("\n") : "no log yet");
+      io.out(fs3.existsSync(logPath(home)) ? fs3.readFileSync(logPath(home), "utf8").split("\n").slice(-200).join("\n") : "no log yet");
       return 0;
     }
     if (sub === "stop") {
@@ -312,8 +395,8 @@ async function main(argv, io) {
   return 1;
 }
 if (process.env.UNIFE_PAGES_CLI_LIB !== "1") {
-  const here = path4.dirname(fileURLToPath(import.meta.url));
-  const pluginRoot = process.env.UNIFE_PAGES_PLUGIN_ROOT ?? path4.resolve(here, "..");
+  const here = path5.dirname(fileURLToPath(import.meta.url));
+  const pluginRoot = process.env.UNIFE_PAGES_PLUGIN_ROOT ?? path5.resolve(here, "..");
   const exit = (code) => process.stdout.write("", () => process.stderr.write("", () => process.exit(code)));
   main(process.argv.slice(2), { out: (t) => process.stdout.write(t + "\n"), err: (t) => process.stderr.write(t + "\n"), env: process.env, pluginRoot }).then(exit, (e) => {
     process.stderr.write(`unife-pages: ${e.message}

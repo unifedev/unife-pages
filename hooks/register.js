@@ -8,7 +8,7 @@ var state = {
   pageRoot: null,
   pageUrl: null,
   pluginRoot: "",
-  pluginVersion: "0.6.38",
+  pluginVersion: "0.6.39",
   socketPath: null,
   nodePath: null,
   bridge: null,
@@ -916,7 +916,7 @@ function flushHeld($) {
 }
 
 // src/mod/register.ts
-var PLUGIN_VERSION = "0.6.38";
+var PLUGIN_VERSION = "0.6.39";
 async function ids($) {
   state.sessionId = await $.session.id();
   state.cwd = await $.session.cwd();

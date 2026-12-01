@@ -1,7 +1,7 @@
 // src/bridge/main.ts
 import http from "node:http";
-import fs2 from "node:fs";
-import path4 from "node:path";
+import fs3 from "node:fs";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/paths.ts
@@ -125,6 +125,91 @@ function spawnDaemon(home2, pluginRoot2, env = process.env) {
 }
 var backoffMs = (attempt) => Math.min(5e3, 300 * (attempt + 1));
 
+// src/shared/install.ts
+import fs2 from "node:fs";
+import path4 from "node:path";
+function place(p) {
+  if (!p || !path4.isAbsolute(p)) return null;
+  const below = [];
+  for (let at = p; ; ) {
+    try {
+      const real2 = fs2.realpathSync.native(at);
+      if (below.includes("..")) return null;
+      return path4.join(real2, ...below.filter((s) => s !== "." && s !== ""));
+    } catch {
+      const up = path4.dirname(at);
+      if (up === at) return null;
+      below.unshift(path4.basename(at));
+      at = up;
+    }
+  }
+}
+function newerThan(a, b) {
+  const x = /^(\d+)\.(\d+)\.(\d+)$/.exec(a), y = /^(\d+)\.(\d+)\.(\d+)$/.exec(b);
+  if (!x || !y) return false;
+  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) > Number(y[i]);
+  return false;
+}
+var isVersion = (v) => /^\d+\.\d+\.\d+$/.test(v);
+function pluginVersion(root) {
+  try {
+    return String(JSON.parse(fs2.readFileSync(path4.join(root, ".claude-plugin", "plugin.json"), "utf8")).version ?? "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+}
+function readInstalls(env = process.env) {
+  const config = claudeConfigDir(env);
+  const out2 = { cache: config ? place(path4.join(config, "plugins", "cache")) : null, installed: /* @__PURE__ */ new Set(), listed: /* @__PURE__ */ new Map() };
+  if (!config) return out2;
+  const read = (file) => {
+    try {
+      return JSON.parse(fs2.readFileSync(file, "utf8"));
+    } catch {
+      return {};
+    }
+  };
+  const plugins = read(path4.join(config, "plugins", "installed_plugins.json")).plugins ?? {};
+  const enabled = read(path4.join(config, "settings.json")).enabledPlugins ?? {};
+  for (const [key, entries] of Object.entries(plugins)) {
+    if (!key.startsWith("unife-pages@") || !Array.isArray(entries)) continue;
+    for (const e of entries) {
+      if (typeof e?.installPath !== "string" || typeof e.scope !== "string") continue;
+      const at = place(e.installPath);
+      if (!at) continue;
+      const scopes = out2.listed.get(at) ?? /* @__PURE__ */ new Set();
+      scopes.add(e.scope);
+      out2.listed.set(at, scopes);
+      if (e.scope === "user" && enabled[key] === true && isCacheFolder(at, out2.cache)) out2.installed.add(at);
+    }
+  }
+  return out2;
+}
+function isCacheFolder(placed, cache) {
+  if (!cache) return false;
+  const rel = path4.relative(cache, placed);
+  return !!rel && !rel.startsWith("..") && !path4.isAbsolute(rel) && rel.split(path4.sep).length === 3;
+}
+function orphanedDaemon(a, installs) {
+  if (!a.daemonRoot || !isVersion(a.ownVersion) || !isVersion(a.daemonVersion) || newerThan(a.daemonVersion, a.ownVersion)) return false;
+  const own = place(a.ownRoot), theirs = place(a.daemonRoot);
+  if (!own || !theirs || own === theirs) return false;
+  return installs.installed.has(own) && isCacheFolder(theirs, installs.cache) && !installs.installed.has(theirs);
+}
+function startRoot(ownRoot, installs) {
+  const own = place(ownRoot);
+  if (!own || !isCacheFolder(own, installs.cache) || installs.installed.has(own)) return ownRoot;
+  const scopes = installs.listed.get(own);
+  if (scopes && (scopes.has("project") || scopes.has("local"))) return ownRoot;
+  let best = null;
+  for (const root of installs.installed) {
+    if (!fs2.existsSync(path4.join(root, "bin", "daemon.js"))) continue;
+    const version = pluginVersion(root);
+    if (!best || newerThan(version, best.version)) best = { root, version };
+  }
+  return best?.root ?? ownRoot;
+}
+
 // src/shared/protocol.ts
 var BRIDGE_HEADER = "x-unife-bridge";
 
@@ -135,7 +220,7 @@ var argOf = (n) => {
 };
 var sid = argOf("session");
 var cwd = argOf("cwd") ?? "";
-var pluginRoot = argOf("plugin-root") ?? path4.resolve(path4.dirname(fileURLToPath(import.meta.url)), "..");
+var pluginRoot = argOf("plugin-root") ?? path5.resolve(path5.dirname(fileURLToPath(import.meta.url)), "..");
 var parentPid = Number(argOf("parent-pid")) || process.ppid;
 var clearedFrom = argOf("cleared-from");
 var forkOf = argOf("fork-of");
@@ -160,39 +245,31 @@ var out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var real = (p) => {
   try {
-    return fs2.realpathSync(p);
+    return fs3.realpathSync(p);
   } catch {
-    return path4.resolve(p);
+    return path5.resolve(p);
   }
 };
 function installed(root) {
   const config = claudeConfigDir();
   if (!config) return false;
-  const rel = path4.relative(real(path4.join(config, "plugins", "cache")), real(root));
-  return !rel.startsWith("..") && !path4.isAbsolute(rel) && rel.split(path4.sep).length === 3;
+  const rel = path5.relative(real(path5.join(config, "plugins", "cache")), real(root));
+  return !rel.startsWith("..") && !path5.isAbsolute(rel) && rel.split(path5.sep).length === 3;
 }
 var fromInstall = installed(pluginRoot);
-function pluginVersion() {
-  try {
-    return String(JSON.parse(fs2.readFileSync(path4.join(pluginRoot, ".claude-plugin", "plugin.json"), "utf8")).version ?? "0.0.0");
-  } catch {
-    return "0.0.0";
-  }
-}
-function newerThan(a, b) {
-  const x = /^(\d+)\.(\d+)\.(\d+)$/.exec(a), y = /^(\d+)\.(\d+)\.(\d+)$/.exec(b);
-  if (!x || !y) return false;
-  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) > Number(y[i]);
-  return false;
-}
+var pluginVersion2 = () => pluginVersion(pluginRoot);
 var ended = false;
 var superseded = false;
 var handingOver = 0;
 var signalled = /* @__PURE__ */ new Set();
 function maybeHandOver(m, own) {
-  if (m.type !== "hello" || !fromInstall || handingOver || signalled.size >= 2) return;
-  const { version = "", pid = 0 } = m.daemon ?? {};
-  if (!(pid > 0) || signalled.has(pid) || !newerThan(own, version)) return;
+  if (m.type !== "hello" || handingOver || signalled.size >= 2) return;
+  const { version = "", pid = 0, root } = m.daemon ?? {};
+  if (!(pid > 0) || signalled.has(pid)) return;
+  let why;
+  if (fromInstall && newerThan(own, version)) why = `plugin ${own} is newer than the daemon ${version} (pid ${pid}): stopping it to start ${own}`;
+  else if (orphanedDaemon({ ownRoot: pluginRoot, ownVersion: own, daemonRoot: root, daemonVersion: version }, readInstalls())) why = `the daemon ${version} (pid ${pid}) runs from ${root}, which is no longer installed: stopping it to start ${own} from ${pluginRoot}`;
+  else return;
   try {
     process.kill(pid, "SIGTERM");
   } catch {
@@ -200,7 +277,7 @@ function maybeHandOver(m, own) {
   }
   handingOver = pid;
   signalled.add(pid);
-  out({ type: "status", text: `plugin ${own} is newer than the daemon ${version} (pid ${pid}): stopping it to start ${own}` });
+  out({ type: "status", text: why });
 }
 async function exited(pid, ms) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) {
@@ -213,8 +290,8 @@ async function exited(pid, ms) {
 }
 function connect() {
   return new Promise((resolve) => {
-    const pluginDirs = (process.env.CLAUDE_CODE_PLUGIN_DIRS ?? "").split(path4.delimiter).map((d) => d.trim()).filter(Boolean);
-    const own = pluginVersion();
+    const pluginDirs = (process.env.CLAUDE_CODE_PLUGIN_DIRS ?? "").split(path5.delimiter).map((d) => d.trim()).filter(Boolean);
+    const own = pluginVersion2();
     const body = { sessionId: sid, cwd, pluginRoot, pluginVersion: own, parentPid, ...clearedFrom ? { clearedFrom } : {}, ...forkOf ? { forkOf } : {}, ...resumedFrom ? { resumedFrom } : {}, ...ifFree ? { ifFree: true } : {}, ...missed ? { missed } : {}, ...pluginDirs.length ? { pluginDirs } : {}, ...process.env.BB_THREAD_ID ? { underHost: "bb", underHostId: process.env.BB_THREAD_ID } : {}, ...startValue ? { startValue } : {} };
     const text = JSON.stringify(body);
     const req = http.request({
@@ -296,12 +373,12 @@ for (let attempt = 0; ; attempt++) {
     handingOver = 0;
     const pid = spawnDaemon(home, pluginRoot);
     startedAt = Date.now();
-    out({ type: "status", text: pid ? `started the unife-pages daemon ${pluginVersion()} (pid ${pid})` : "waiting for the daemon another process is starting" });
+    out({ type: "status", text: pid ? `started the unife-pages daemon ${pluginVersion2()} (pid ${pid})` : "waiting for the daemon another process is starting" });
     await sleep(400);
     continue;
   }
   if (r === "refused" && Date.now() - startedAt > 1e4) {
-    const pid = spawnDaemon(home, pluginRoot);
+    const pid = spawnDaemon(home, startRoot(pluginRoot, readInstalls()));
     startedAt = Date.now();
     out({ type: "status", text: pid ? `started the unife-pages daemon (pid ${pid})` : "waiting for the daemon another process is starting" });
     await sleep(400);
