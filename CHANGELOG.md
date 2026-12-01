@@ -1,9 +1,29 @@
 # Changelog
 
-Derived from the private monorepo's CHANGELOG (`unifedev/unife` c4afd37): the parts that
+Derived from the private monorepo's CHANGELOG (`unifedev/unife` a09fc15): the parts that
 concern the Claude Code plugin and the server inlined into it. References to `reviews/`, `NOTES.md`, `DESIGN.md`
 and branch names are to that monorepo. It begins at 0.6.39; each earlier release's notes are in its own tag
 (`unife-pages--v<version>`).
+
+## 0.6.40 — 2026-12-01
+
+The home carries no product name and no mark, and no page's shortcut carries one: the home and its shortcut are
+named "Home", a page's shortcut by its title ("Page" when it has none), and no icon is linked.
+
+`@unifedev/claude-pages` 0.6.40; `@unifedev/pages-core` 0.6.20. The bb plugin `@unifedev/thread-pages` 1.14.15 gets
+the same change from the branch `bb-1.14`. No agent text changed (unife-is-its-own-project, amended).
+
+### `@unifedev/pages-core`
+
+- **No name and no mark.** The home's bar holds no name and no mark; the shell's head links no icon and no
+  apple-touch icon, and no manifest lists an icon; the home's head and manifest are named "Home", a session page's by
+  its title, else "Page", and describe it by its project, else by that name. The mark's files and their generated
+  module are gone. Tests: `test/serving/web-app.test.ts`, `test/agent/home.test.ts` (05 R2.14, R2.14a, R-S12; 08
+  A210, A224).
+
+### `@unifedev/claude-pages`
+
+- `plugin.json` 0.6.40: the daemon bundle carries the pages-core change.
 
 ## 0.6.39 — 2026-12-01
 
